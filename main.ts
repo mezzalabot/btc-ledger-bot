@@ -12,7 +12,7 @@
 // trend finally gets size. RAY is never entered on the SMA filter (its
 // 15-minute volatility vs BTC is structurally the highest; tested, it hurts
 // every window), but it stays tracked so the 0-trade fallback can pick it if
-// it is the best-momentum asset at step 250.
+// it is the best-momentum asset at step 286.
 //
 // The protocol (agent-fun/btc-ledger/v1), one JSON object per line each way:
 //   - In: {"asset":"ETH","t":<close, ms>,"open":"...","high":"...","low":"...","close":"...","volume":"0"}
@@ -65,8 +65,14 @@ const PYRAMID_GAP_STEPS = 4; // minimum steps between adds on one asset
 const TRAIL_BPS = 200; // 2%
 // 0-trade fallback: at this step, if no trade has filled yet, buy the
 // best-momentum asset once at the minimum size so the entry is never
-// disqualified for having no trade.
-const FALLBACK_STEP = 250;
+// disqualified for having no trade. Step 286 is the last step whose order
+// still fills (it fills at step 287's open; RULES.txt: "An order decided on
+// the last step does not fill"). Buying at 286 instead of earlier costs only
+// the round-trip fee plus one 15-minute move on 20% exposure, and the
+// position is closed by the final sale. This is an explicit exception to
+// the no-new-buys-after-step-264 rule: fallback only, once only, only when
+// no trade has filled and nothing is held or pending.
+const FALLBACK_STEP = 286;
 const HOLD = { action: 'hold' } as const;
 
 type Asset = (typeof TRACKED_ASSETS)[number];
@@ -274,8 +280,10 @@ function decide(line: string): object {
     }
   }
 
-  // --- 0-trade fallback: at step 250, if no trade has filled yet and nothing
+  // --- 0-trade fallback: at step 286, if no trade has filled yet and nothing
   // is held or pending, buy the best-momentum asset once at the minimum size.
+  // Explicit exception to the no-new-buys-after-step-264 rule (fallback only,
+  // once only); 286 is the last step whose order still fills (step 287 open).
   if (step === FALLBACK_STEP && !fallbackFired) {
     const anyPosition = [...views.values()].some((x) => x.held || x.pending !== null);
     if (filledTrades === 0 && !anyPosition) {
