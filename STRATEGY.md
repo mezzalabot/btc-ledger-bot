@@ -119,7 +119,7 @@ close since entry (for the trailing stop). All arithmetic is exact integer
 | hold (baseline) | 1.000000 | 1.000000 | 0.00% | 0 | 0 |
 | momentum (baseline) | 0.620892 | 0.787967 | 21.20% | 440 | 0.232408 |
 | v1 (this repo, commit 35d0ba3) | 1.017577 | 1.026657 | 0.88% | 4 | 0.003681 |
-| **v2 (this repo)** | **1.041640** | **1.055577** | **1.32%** | **6** | **0.004514** |
+| **v2 (this repo)** | **1.041640** | **1.055577** | **1.32%** | **6** | **0.006769** |
 
 v2's six fills on the practice window: ETH buy 20% (step 52), SOL buy 20%
 (step 75), SOL sell (step 190, SMA exit), ETH pyramid add 50% (step 231 —
