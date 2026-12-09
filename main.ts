@@ -1,12 +1,18 @@
-// BTC Ledger bot: slow-trend rider on ETH and SOL quoted in BTC.
+// BTC Ledger bot v2: slow-trend rider with pyramiding, trailing stop and a
+// 0-trade fallback. ETH and SOL quoted in BTC.
 //
 // Idea (see STRATEGY.md): the score is final BTC times (1 - worst drawdown), so
-// losing less matters as much as gaining more. The bot rides only a confirmed
-// slow uptrend (price above a rising 48-candle / 12-hour average), exits as soon
-// as the price slips 1% under that average, trades at the minimum size (20% of
-// total holdings), and never trades RAY, whose 15-minute volatility against BTC
-// is structurally the highest of the three assets. A few slow trades, no
-// whipsaw, no chasing.
+// losing less matters as much as gaining more — but in a top-3-of-8140 payout
+// structure a clean 1.02 pays exactly $0, the same as blowing up. v1 capped
+// exposure at 40% and so capped its upside. v2 keeps v1's low-drawdown entry
+// discipline and adds conditional upside: once a first 20% tranche is in
+// profit by 1%, it adds 50% of total holdings into that position (total
+// exposure capped at 80%), protected by a 2% trailing stop from the peak
+// close. A failed breakout risks only the first tranche; a real multi-day
+// trend finally gets size. RAY is never entered on the SMA filter (its
+// 15-minute volatility vs BTC is structurally the highest; tested, it hurts
+// every window), but it stays tracked so the 0-trade fallback can pick it if
+// it is the best-momentum asset at step 250.
 //
 // The protocol (agent-fun/btc-ledger/v1), one JSON object per line each way:
 //   - In: {"asset":"ETH","t":<close, ms>,"open":"...","high":"...","low":"...","close":"...","volume":"0"}
@@ -23,10 +29,12 @@
 //     order was rejected (no candle) and nothing changed. A buy's spend stays
 //     reserved (waitingBuys) until its fill, so the affordability check the bot
 //     runs is the same check the replay runs.
+//   - Per position: its cost basis (the spends of its filled buys), its peak
+//     close since entry (for the trailing stop), and the step of its last add.
 //   - Total holdings E: BTC balance plus every position at its latest close.
-//     A buy of 20 spends floor(E * 20 / 100); a sell of 100 sells the whole
-//     position. All arithmetic is BigInt: the price strings are exact, no
-//     float touches them. No randomness, no network, no clock.
+//     A buy of N spends floor(E * N / 100); a sell of 100 sells the whole
+//     position. All arithmetic is exact integer (BigInt): the price strings are
+//     exact and no float touches them. No randomness, no network, no clock.
 //
 // Laid out like an entrant's repository: the grader runs `node /bot/main.ts`
 // with this directory mounted at /bot. One file, no import, erasable
@@ -38,7 +46,8 @@ const STEP_MS = 15 * 60_000;
 const PBTC = 10n ** 12n;
 const FEE_NUM = 9970n;
 const FEE_DEN = 10_000n;
-const TRADE_ASSETS = ['ETH', 'SOL'] as const;
+const TRADE_ASSETS = ['ETH', 'SOL'] as const; // initial entry + pyramid adds
+const TRACKED_ASSETS = ['ETH', 'SOL', 'RAY'] as const; // closes tracked (fallback ranking needs RAY too)
 const SMA_N = 48; // 48 fifteen-minute candles = 12 hours
 const EXIT_BUFFER_NUM = 9900n; // exit when close < SMA * 99/100
 const EXIT_BUFFER_DEN = 10_000n;
@@ -47,9 +56,20 @@ const SELL_PCT = 100;
 const COOLDOWN_STEPS = 4; // do not rebuy an asset within 4 steps of selling it
 const LATE_CUT_STEPS = 24; // no new buys in the last 24 steps (6 hours)
 const TOTAL_STEPS = 288;
+// Pyramiding: add when the position is in profit, up to 80% total exposure.
+const PYRAMID_TRIGGER_BPS = 100; // position profit above cost basis, in bps
+const PYRAMID_ADD_PCT = 50; // % of total holdings per add
+const PYRAMID_MAX_EXPOSURE_BPS = 8000; // total position value / total holdings
+const PYRAMID_GAP_STEPS = 4; // minimum steps between adds on one asset
+// Trailing stop: exit when the close falls this far below the peak close.
+const TRAIL_BPS = 200; // 2%
+// 0-trade fallback: at this step, if no trade has filled yet, buy the
+// best-momentum asset once at the minimum size so the entry is never
+// disqualified for having no trade.
+const FALLBACK_STEP = 250;
 const HOLD = { action: 'hold' } as const;
 
-type Asset = (typeof TRADE_ASSETS)[number];
+type Asset = (typeof TRACKED_ASSETS)[number];
 
 interface Pending {
   side: 'buy' | 'sell';
@@ -63,18 +83,27 @@ interface AssetView {
   held: boolean;
   pending: Pending | null;
   coolUntilStep: number;
+  /** Sum of the spends of the position's filled buys. */
+  costBasis: bigint;
+  /** Highest close since the position was opened. */
+  peakClose: bigint;
+  lastAddStep: number;
 }
 
 const views = new Map<string, AssetView>();
-for (const a of TRADE_ASSETS) views.set(a, { closes: [], held: false, pending: null, coolUntilStep: -1 });
+for (const a of TRACKED_ASSETS) {
+  views.set(a, { closes: [], held: false, pending: null, coolUntilStep: -1, costBasis: 0n, peakClose: 0n, lastAddStep: -1000 });
+}
 
 // The bot's own ledger, replicated from its decisions and the opens/closes read.
 let btc = PBTC;
-const qty = new Map<string, bigint>([['ETH', 0n], ['SOL', 0n]]);
+const qty = new Map<string, bigint>([['ETH', 0n], ['SOL', 0n], ['RAY', 0n]]);
 const latest = new Map<string, bigint>();
 let waitingBuys = 0n;
 let lastT: number | null = null;
 let step = -1; // increments on each new step (distinct t)
+let filledTrades = 0;
+let fallbackFired = false;
 
 const afterFee = (x: bigint): bigint => (x * FEE_NUM) / FEE_DEN;
 const value = (q: bigint, p: bigint): bigint => (q * p) / PBTC;
@@ -86,6 +115,38 @@ function equity(): bigint {
     if (q > 0n) e += value(q, latest.get(a) ?? 0n);
   }
   return e;
+}
+
+function positionValue(a: string): bigint {
+  const q = qty.get(a) ?? 0n;
+  return q > 0n ? value(q, latest.get(a) ?? 0n) : 0n;
+}
+
+function totalPositionValue(): bigint {
+  let s = 0n;
+  for (const a of qty.keys()) s += positionValue(a);
+  return s;
+}
+
+function smaOf(a: string): { sma: bigint; prev: bigint } | null {
+  const hist = views.get(a)!.closes;
+  if (hist.length < SMA_N + 1) return null;
+  let sum = 0n;
+  for (let i = hist.length - SMA_N; i < hist.length; i++) sum += hist[i]!;
+  let sumPrev = 0n;
+  for (let i = hist.length - SMA_N - 1; i < hist.length - 1; i++) sumPrev += hist[i]!;
+  return { sma: sum / BigInt(SMA_N), prev: sumPrev / BigInt(SMA_N) };
+}
+
+/** True when a's momentum (close/SMA - 1) exceeds b's, exactly. */
+function momentumGreater(a: string, b: string): boolean {
+  const sa = smaOf(a);
+  const sb = smaOf(b);
+  if (!sa || !sb) return false;
+  const ca = latest.get(a)!;
+  const cb = latest.get(b)!;
+  // (ca-sa)/sa > (cb-sb)/sb  <=>  (ca-sa)*sb > (cb-sb)*sa
+  return (ca - sa.sma) * sb.sma > (cb - sb.sma) * sa.sma;
 }
 
 /**
@@ -109,12 +170,18 @@ function settlePending(asset: Asset, v: AssetView, t: number, open: bigint): voi
     btc -= p.amount;
     qty.set(asset, (qty.get(asset) ?? 0n) + q);
     v.held = true;
+    v.costBasis += p.amount;
+    v.lastAddStep = step;
+    filledTrades += 1;
     return;
   }
   const gross = value(p.amount, open);
   btc += afterFee(gross);
   qty.set(asset, (qty.get(asset) ?? 0n) - p.amount);
   v.held = false;
+  v.costBasis = 0n;
+  v.peakClose = 0n;
+  filledTrades += 1;
 }
 
 function decide(line: string): object {
@@ -141,27 +208,25 @@ function decide(line: string): object {
     lastT = tt;
     step += 1;
   }
-  // RAY (and anything outside the traded pair) is never touched: hold.
-  if (asset !== 'ETH' && asset !== 'SOL') return HOLD;
+  const v = views.get(asset);
+  if (!v) return HOLD;
   const a = asset as Asset;
-  const v = views.get(a)!;
   const o = BigInt(open);
   const k = BigInt(close);
   settlePending(a, v, tt, o);
   latest.set(a, k);
   v.closes.push(k);
-  const hist = v.closes;
-  if (hist.length < SMA_N + 1) return HOLD;
-  let sum = 0n;
-  for (let i = hist.length - SMA_N; i < hist.length; i++) sum += hist[i]!;
-  const sma = sum / BigInt(SMA_N);
-  let sumPrev = 0n;
-  for (let i = hist.length - SMA_N - 1; i < hist.length - 1; i++) sumPrev += hist[i]!;
-  const smaPrev = sumPrev / BigInt(SMA_N);
+  if (v.held && k > v.peakClose) v.peakClose = k;
+  const s = smaOf(a);
+  if (!s) return HOLD;
   const eq = equity();
+
   if (v.held) {
-    // Exit as soon as the close slips 1% under the slow average.
-    if (k * EXIT_BUFFER_DEN < sma * EXIT_BUFFER_NUM) {
+    // --- exits: the slow SMA exit, or the 2% trailing stop off the peak close.
+    let exit = false;
+    if (k * EXIT_BUFFER_DEN < s.sma * EXIT_BUFFER_NUM) exit = true;
+    if (!exit && v.peakClose > 0n && k * 10_000n < v.peakClose * BigInt(10_000 - TRAIL_BPS)) exit = true;
+    if (exit) {
       const left = qty.get(a) ?? 0n;
       if (left <= 0n) return HOLD;
       const want = eq; // sell 100% of total holdings, capped at the whole position
@@ -172,18 +237,63 @@ function decide(line: string): object {
       v.coolUntilStep = step + COOLDOWN_STEPS;
       return { action: 'sell', pct: SELL_PCT };
     }
+    // --- pyramid add: in profit, still above the average, early enough, and
+    // under the 80% total-exposure cap (the cap is what keeps adds to the
+    // single strongest mover: a second 20% position plus a 50% add would
+    // breach it, so adds only fire on a concentrated book).
+    if ((TRADE_ASSETS as readonly string[]).includes(a)) {
+      const profitOk = v.costBasis > 0n && positionValue(a) * 10_000n > v.costBasis * BigInt(10_000 + PYRAMID_TRIGGER_BPS);
+      const inTrend = k > s.sma;
+      const gapOk = step >= v.lastAddStep + PYRAMID_GAP_STEPS;
+      const earlyOk = step < TOTAL_STEPS - LATE_CUT_STEPS;
+      if (profitOk && inTrend && gapOk && earlyOk) {
+        const want = (eq * BigInt(PYRAMID_ADD_PCT)) / 100n;
+        const capOk = (totalPositionValue() + want) * 10_000n <= eq * BigInt(PYRAMID_MAX_EXPOSURE_BPS);
+        if (capOk && want > 0n && want <= btc - waitingBuys) {
+          v.pending = { side: 'buy', t: tt, amount: want };
+          waitingBuys += want;
+          return { action: 'buy', pct: PYRAMID_ADD_PCT };
+        }
+      }
+    }
     return HOLD;
   }
-  // Not held: enter only on a confirmed slow uptrend, early enough in the
-  // window, past the cooldown, and only when the spend is actually affordable.
-  if (step >= TOTAL_STEPS - LATE_CUT_STEPS) return HOLD;
-  if (step < v.coolUntilStep) return HOLD;
-  if (k > sma && sma > smaPrev) {
-    const want = (eq * BigInt(BUY_PCT)) / 100n;
-    if (want > btc - waitingBuys) return HOLD;
-    v.pending = { side: 'buy', t: tt, amount: want };
-    waitingBuys += want;
-    return { action: 'buy', pct: BUY_PCT };
+
+  // --- not held: initial entry on a confirmed slow uptrend (ETH/SOL only).
+  if ((TRADE_ASSETS as readonly string[]).includes(a)) {
+    const earlyOk = step < TOTAL_STEPS - LATE_CUT_STEPS;
+    const coolOk = step >= v.coolUntilStep;
+    const trendOk = k > s.sma && s.sma > s.prev;
+    if (earlyOk && coolOk && trendOk) {
+      const want = (eq * BigInt(BUY_PCT)) / 100n;
+      if (want > 0n && want <= btc - waitingBuys) {
+        v.pending = { side: 'buy', t: tt, amount: want };
+        waitingBuys += want;
+        return { action: 'buy', pct: BUY_PCT };
+      }
+    }
+  }
+
+  // --- 0-trade fallback: at step 250, if no trade has filled yet and nothing
+  // is held or pending, buy the best-momentum asset once at the minimum size.
+  if (step === FALLBACK_STEP && !fallbackFired) {
+    const anyPosition = [...views.values()].some((x) => x.held || x.pending !== null);
+    if (filledTrades === 0 && !anyPosition) {
+      let best = true;
+      for (const other of views.keys()) {
+        if (other === a) continue;
+        if (!momentumGreater(a, other)) { best = false; break; }
+      }
+      if (best) {
+        const want = (eq * BigInt(BUY_PCT)) / 100n;
+        if (want > 0n && want <= btc - waitingBuys) {
+          v.pending = { side: 'buy', t: tt, amount: want };
+          waitingBuys += want;
+          fallbackFired = true;
+          return { action: 'buy', pct: BUY_PCT };
+        }
+      }
+    }
   }
   return HOLD;
 }
